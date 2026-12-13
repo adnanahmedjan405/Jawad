@@ -1,0 +1,40 @@
+name: TikTok to YouTube
+
+on:
+  schedule:
+    # Time UTC mein hai. Pakistan: 5:07 AM, 4:07 PM, 8:07 PM
+    - cron: '7 0,11,15 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Sirf test (upload nahi hoga)'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tiktok-youtube
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node bot.mjs
+        env:
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          TIKWM_KEY: ${{ secrets.TIKWM_KEY }}
+          WORKER_URL: ${{ secrets.WORKER_URL }}
+          WORKER_KEY: ${{ secrets.WORKER_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          PUBLISH_PRIVACY: public
+          MAX_DURATION_SEC: 180
