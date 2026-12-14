@@ -25,6 +25,10 @@ OCR_MAX_FPS = float(os.environ.get("OCR_MAX_FPS", "2"))           # ek second me
 OCR_MAX_FRAMES = int(os.environ.get("OCR_MAX_FRAMES", "240"))     # lambi video mein kul frames ki had (speed ke liye)
 OCR_SIDE = int(os.environ.get("OCR_SIDE", "720"))                 # OCR ke liye frame ka chhota side
 OCR_MAX_REGIONS = int(os.environ.get("OCR_MAX_REGIONS", "12"))    # ek video mein max blur dabbe
+OCR_MIN_HITS = int(os.environ.get("OCR_MIN_HITS", "2"))           # kam se kam itne frames mein dikhe tab blur
+OCR_MIN_CONF = float(os.environ.get("OCR_MIN_CONF", "0.65"))      # is se kam yaqeen wala text blur nahi hoga
+OCR_MIN_CHARS = int(os.environ.get("OCR_MIN_CHARS", "2"))         # kam az kam itne huroof/ginti padhe jayen
+OCR_MAX_AREA = float(os.environ.get("OCR_MAX_AREA", "0.30"))      # frame ka itne hisse se bara box blur nahi hoga
 
 result = {"ok": False, "transcript": "", "stage": "", "error": "", "edit_mode": "", "ocr_regions": 0}
 SECRETS = []
@@ -147,8 +151,19 @@ def _parse_box(item):
     return None
 
 
+def _iou(a, b):
+    ix0, iy0 = max(a[0], b[0]), max(a[1], b[1])
+    ix1, iy1 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = ix1 - ix0, iy1 - iy0
+    if iw <= 0 or ih <= 0:
+        return 0.0
+    inter = iw * ih
+    ua = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / ua if ua > 0 else 0.0
+
+
 def find_text_regions(src):
-    """Poori video ke frames mein text ke dabbe dhoondhta hai.
+    """Sirf asli parha jane wala text dhoondhta hai (detect + recognize), aur sirf utni der jitni der wo screen par ho.
     Return: [(x, y, w, h, start_sec, end_sec), ...] source video ke pixels aur source ke waqt mein."""
     t_begin = time.time()
     sw, sh = probe_dims(src)
@@ -170,16 +185,25 @@ def find_text_regions(src):
 
     engine = RapidOCR()
     tracks = []                      # har track = ek jagah ka text jo kuch der tak screen par raha
-    gap = step * 1.6 + 0.3
+    gap = step * 1.6                 # sirf 1 frame miss hone tak track jari rehta hai
+    n_raw = 0
     for idx, name in enumerate(files):
         t = idx * step
         try:
-            res, _ = engine(os.path.join("ocr_frames", name), use_det=True, use_cls=False, use_rec=False)
+            res, _ = engine(os.path.join("ocr_frames", name), use_det=True, use_cls=False, use_rec=True)
         except Exception as e:
             print("ocr frame skipped:", clean(e)[:100])
             continue
         for item in (res or []):
-            pts = _parse_box(item)
+            try:
+                text, score = str(item[1]), float(item[2])
+            except Exception:
+                continue
+            if score < OCR_MIN_CONF:                         # pakka text nahi = chhor do
+                continue
+            if sum(1 for ch in text if ch.isalnum()) < OCR_MIN_CHARS:   # 1 harf / nishan = shor
+                continue
+            pts = _parse_box(item[0])
             if pts is None:
                 continue
             x0, y0 = pts[:, 0].min() * sx, pts[:, 1].min() * sy
@@ -187,48 +211,45 @@ def find_text_regions(src):
             bw, bh = x1 - x0, y1 - y0
             if bh < 8 * sy or bw < 8 * sx:                    # bohat chhota = shor
                 continue
-            if bw * bh > 0.6 * sw * sh:                       # poora frame = ghalat detection
+            if bw * bh > OCR_MAX_AREA * sw * sh:              # bohat bara dabba = ghalat detection
                 continue
-            px, py = 0.30 * bh + 6, 0.25 * bh + 4             # text ke aas paas thori jagah
-            x0, y0, x1, y1 = max(0, x0 - px), max(0, y0 - py), min(sw, x1 + px), min(sh, y1 + py)
-            area = (x1 - x0) * (y1 - y0)
-            best = None
+            n_raw += 1
+            px, py = 0.12 * bh + 3, 0.10 * bh + 2             # text ke bilkul qareeb, bara dabba nahi
+            box = (max(0, x0 - px), max(0, y0 - py), min(sw, x1 + px), min(sh, y1 + py))
+            best, best_iou = None, 0.35
             for tr in tracks:
-                if tr["t1"] < t - gap:
+                if tr["t1"] >= t or tr["t1"] < t - gap:
                     continue
-                m = 0.5 * (y1 - y0)
-                if x0 > tr["x1"] + m or x1 < tr["x0"] - m or y0 > tr["y1"] + m or y1 < tr["y0"] - m:
-                    continue
-                ux0, uy0 = min(x0, tr["x0"]), min(y0, tr["y0"])
-                ux1, uy1 = max(x1, tr["x1"]), max(y1, tr["y1"])
-                tarea = (tr["x1"] - tr["x0"]) * (tr["y1"] - tr["y0"])
-                if (ux1 - ux0) * (uy1 - uy0) <= 4.0 * max(area, tarea):   # dabba bohat na phaile
-                    best = (tr, ux0, uy0, ux1, uy1)
-                    break
+                v = _iou(box, (tr["x0"], tr["y0"], tr["x1"], tr["y1"]))
+                if v >= best_iou:
+                    best, best_iou = tr, v
             if best:
-                tr, ux0, uy0, ux1, uy1 = best
-                tr.update(x0=ux0, y0=uy0, x1=ux1, y1=uy1, t1=t)
+                best.update(x0=min(best["x0"], box[0]), y0=min(best["y0"], box[1]),
+                            x1=max(best["x1"], box[2]), y1=max(best["y1"], box[3]), t1=t, hits=best["hits"] + 1)
             else:
-                tracks.append({"x0": x0, "y0": y0, "x1": x1, "y1": y1, "t0": t, "t1": t})
+                tracks.append({"x0": box[0], "y0": box[1], "x1": box[2], "y1": box[3], "t0": t, "t1": t, "hits": 1})
     shutil.rmtree("ocr_frames", ignore_errors=True)
 
     even = lambda v: int(v) // 2 * 2
     regions = []
     for tr in tracks:
+        if tr["hits"] < OCR_MIN_HITS:                         # 1 frame ka chamakta shor = blur nahi
+            continue
         x0, y0 = even(max(0, tr["x0"])), even(max(0, tr["y0"]))
         x1, y1 = min(sw, even(tr["x1"]) + 2), min(sh, even(tr["y1"]) + 2)
         w, h = even(x1 - x0), even(y1 - y0)
         if w < 8 or h < 8:
             continue
-        a = max(0.0, tr["t0"] - step * 0.6)
-        b = tr["t1"] + step * 0.6
+        a = max(0.0, tr["t0"] - step * 0.5)                   # text aane se zara pehle
+        b = tr["t1"] + step * 0.5                             # text jaane ke fauran baad band
         regions.append((x0, y0, w, h, a, b))
     if len(regions) > OCR_MAX_REGIONS:
         print("ocr: %d regions found, keeping the %d biggest" % (len(regions), OCR_MAX_REGIONS))
         regions.sort(key=lambda r: (r[5] - r[4]) * r[2] * r[3], reverse=True)
         regions = regions[:OCR_MAX_REGIONS]
     regions.sort(key=lambda r: r[4])
-    print("ocr: %d frames checked (%.2f fps), %d blur regions, %.1fs" % (len(files), fps, len(regions), time.time() - t_begin))
+    print("ocr: %d frames checked (%.2f fps), %d text hits, %d blur regions, %.1fs"
+          % (len(files), fps, n_raw, len(regions), time.time() - t_begin))
     return regions
 
 
