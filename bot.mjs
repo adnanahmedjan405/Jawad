@@ -1,12 +1,17 @@
-// TikTok -> YouTube bot (GitHub Actions). Node 24, koi npm package nahi.
+// TikTok -> YouTube bot (GitHub Actions). Node 24 + Python editor (editor.py), koi npm package nahi.
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 
 const E = process.env;
 const num = (k, d) => (E[k] === undefined || E[k] === '' ? d : Number(E[k]));
 const CFG = {
   maxPages: num('MAX_PAGES', 40), minDur: num('MIN_DURATION_SEC', 3), maxDur: num('MAX_DURATION_SEC', 180),
   maxFail: num('MAX_FAIL_RETRIES', 2), maxPolls: num('MAX_POLLS', 12), minPolls: num('MIN_POLLS_BEFORE_PUBLISH', 3),
-  pollSec: num('POLL_SEC', 60), recoverMax: num('RECOVER_MAX_PER_RUN', 5), privacy: E.PUBLISH_PRIVACY || 'public',
+  pollSec: num('POLL_SEC', 60), recoverMax: num('RECOVER_MAX_PER_RUN', 15), privacy: E.PUBLISH_PRIVACY || 'public',
+  staleDays: num('STALE_DAYS', 3), editTimeoutMin: num('EDIT_TIMEOUT_MIN', 25),
   preferHd: E.PREFER_HD === 'true', dryRun: E.DRY_RUN === 'true',
 };
 // PUBLIC REPO: logs sab dekh sakte hain. Log mein koi naam, link, key ya error body NAHI. Tafseel sirf Google Sheet mein.
@@ -19,11 +24,11 @@ process.on('uncaughtException', crash);
 process.on('unhandledRejection', crash);
 const safeError = m => Object.assign(new Error(m), { safe: true });
 step = 'secrets check';
-for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'SHEET_ID', 'TIKWM_KEY', 'WORKER_URL', 'WORKER_KEY', 'GEMINI_API_KEY'])
+for (const k of ['GOOGLE_SERVICE_ACCOUNT_JSON', 'SHEET_ID', 'TIKWM_KEY', 'GEMINI_API_KEY'])
   if (!E[k]) throw safeError('Secret missing: ' + k);
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const mask = v => { if (v && E.GITHUB_ACTIONS) console.log('::add-mask::' + v); };
+const mask = v => { if (v && E.GITHUB_ACTIONS && !/[\r\n]/.test(v)) console.log('::add-mask::' + v); };
 const log = (...a) => console.log(...a);
 const up = v => String(v || '').trim().toUpperCase();
 const short = v => (typeof v === 'string' ? v : JSON.stringify(v)).replace(/\s+/g, ' ').slice(0, 300);
@@ -131,6 +136,16 @@ function inspect(v) {
 }
 const PARTS = 'status,contentDetails,processingDetails';
 
+// Channel ki latest uploads (private bhi, owner token se) - jin rows mein video ID khali reh gayi unke liye
+async function recentUploads(a) {
+  const H = { headers: { Authorization: 'Bearer ' + await ytToken(a) } };
+  const ch = await ok('channel', 'https://www.googleapis.com/youtube/v3/channels?' + new URLSearchParams({ part: 'contentDetails', mine: 'true' }), H);
+  const pl = ch.items?.[0]?.contentDetails?.relatedPlaylists?.uploads;
+  if (!pl) return [];
+  const l = await ok('uploads', 'https://www.googleapis.com/youtube/v3/playlistItems?' + new URLSearchParams({ part: 'snippet', playlistId: pl, maxResults: '50' }), H);
+  return (l.items || []).map(i => ({ id: i.snippet?.resourceId?.videoId, title: i.snippet?.title || '' })).filter(v => v.id);
+}
+
 // ---------- TikTok: latest, warna sab se viral, phir us se kam viral
 async function fetchVideos(username) {
   const videos = []; let cursor = 0, err = ''; const started = Date.now();
@@ -182,34 +197,50 @@ function pickVideo(list, username, history) {
   return best ? { ...best, reason: 'VIRAL' } : null;
 }
 
+// ---------- Edit (editor.py: download + OCR blur + captions + pro edit, bilkul Facebook wali editing)
+async function editVideo(a, video) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'yt-'));
+  for (const l of video.links) mask(l);
+  await fs.writeFile(path.join(dir, 'job.json'), JSON.stringify({ media_urls: video.links, brand: a.channel_name || '', hook: video.topic }));
+  const p = spawnSync(E.PYTHON || 'python', [path.resolve('editor.py'), 'job.json'], {
+    cwd: dir, stdio: 'inherit', timeout: CFG.editTimeoutMin * 60000, killSignal: 'SIGKILL',
+    env: { ...E, MAX_SEC: String(CFG.maxDur) } });
+  let res = {};
+  try { res = JSON.parse(await fs.readFile(path.join(dir, 'result.json'), 'utf8')); } catch { /* result nahi bani */ }
+  if (p.error?.code === 'ETIMEDOUT') res = { ok: false, stage: 'timeout', error: `Edit ${CFG.editTimeoutMin} min mein poora nahi hua` };
+  else if (!res.ok && !res.error) res = { ok: false, stage: res.stage || 'start', error: p.error ? p.error.message : 'editor.py chala nahi (python/requirements check karein)' };
+  return { dir, file: path.join(dir, 'edited.mp4'), res };
+}
+
 // ---------- Gemini metadata
-const prompt = (channel, topic) => `You are a top YouTube Shorts SEO strategist and viral copywriter.
+const prompt = (channel, topic, transcript) => `You are a top YouTube Shorts SEO strategist and viral copywriter.
 Write metadata for ONE YouTube Short.
 
 CHANNEL NAME: ${channel}
 VIDEO TOPIC (from the original caption): ${topic}
+SPOKEN WORDS in English (from the video itself): ${String(transcript || '').slice(0, 700)}
 
 CORE RULES
 - CHANNEL NAME = context only: niche, audience, tone, search terms.
-- VIDEO TOPIC = the facts of THIS video. Every specific claim (event, action, person, animal, result, emotion, location) MUST be supported by VIDEO TOPIC. Never invent anything. Accuracy beats clickbait.
-- Generic filler like "watch till end", "wait for it", "must watch", "viral video", "OMG", "LOL" is NOT a fact. If the topic is only filler, write BROAD niche-relevant metadata based on CHANNEL NAME without inventing any event.
+- VIDEO TOPIC and SPOKEN WORDS = the facts of THIS video. Every specific claim (event, action, person, animal, result, emotion, location) MUST be supported by them. Never invent anything. Accuracy beats clickbait.
+- Generic filler like "watch till end", "wait for it", "must watch", "viral video", "OMG", "LOL" is NOT a fact. If both are only filler or empty, write BROAD niche-relevant metadata based on CHANNEL NAME without inventing any event.
 - Banned unless the topic explicitly supports it: "You won't believe", "This will shock you", "Nobody expected this", "Watch what happens next".
 - English by default. If the topic is clearly in another language you may keep that language when natural.
 
 TITLE: max 90 characters INCLUDING hashtags. Highest-search keyword first, natural human language, do not copy the topic word-for-word. Exactly 1 relevant emoji, then exactly 2 relevant hashtags at the end (one may be #Shorts).
 
-DESCRIPTION: (1) strong hook with the main keyword, (2) short paragraph on what the video shows, only from the topic and niche, (3) short paragraph on why people love this kind of content, (4) "Why watch" section with 3 short lines starting with •, (5) one line "Keywords:" with 8-12 search phrases, (6) call to like, comment and subscribe, (7) LAST line 10-13 unique hashtags including #Shorts, #YouTubeShorts, #Viral. No links, no < or >, max 2500 characters.
+DESCRIPTION: (1) strong hook with the main keyword, (2) short paragraph on what the video shows, only from the facts and niche, (3) short paragraph on why people love this kind of content, (4) "Why watch" section with 3 short lines starting with •, (5) one line "Keywords:" with 8-12 search phrases, (6) call to like, comment and subscribe, (7) LAST line 10-13 unique hashtags including #Shorts, #YouTubeShorts, #Viral. No links, no < or >, max 2500 characters.
 
 TAGS: 12 to 15 search phrases without #.
 CATEGORY ID: one of "1","2","10","15","17","20","22","23","24","25","26","27","28". If unsure "24".
 
 Return ONLY JSON: {"title":"...","description":"...","tags":["..."],"category_id":"24"}`;
-async function metadata(channel, topic) {
+async function metadata(channel, topic, transcript) {
   let r = {};
   try {
     const b = await ok('gemini', 'https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent', {
       method: 'POST', retries: 4, timeout: 60000, headers: { 'x-goog-api-key': E.GEMINI_API_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: [{ parts: [{ text: prompt(channel, topic) }] }] }) });
+      body: JSON.stringify({ contents: [{ parts: [{ text: prompt(channel, topic, transcript) }] }] }) });
     r = JSON.parse(b.candidates[0].content.parts[0].text.match(/\{[\s\S]*\}/)[0]) || {};
   } catch (e) { log('Gemini fail, simple title use hoga'); }
   const tagRe = /#[\p{L}\p{N}_]+/gu;
@@ -232,24 +263,63 @@ async function metadata(channel, topic) {
   return { title, description: body + '\n\n' + hash, tags, categoryId: cat };
 }
 
-// ---------- Upload (sirf 1 attempt, taake duplicate na bane)
-async function upload(a, video, meta) {
+// ---------- Upload: edited file seedha YouTube par (resumable). Session ki wajah se duplicate nahi banta.
+async function upload(a, file, meta) {
   const access = await ytToken(a);
-  let r;
-  try {
-    r = await http(E.WORKER_URL.replace(/\/+$/, '') + '/', { method: 'POST', timeout: 250000,
-      headers: { 'x-key': E.WORKER_KEY, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ access_token: access, id: video.rawId, urls: video.links, metadata: {
-        snippet: { title: meta.title, description: meta.description, tags: meta.tags, categoryId: meta.categoryId, defaultLanguage: 'en' },
-        status: { privacyStatus: 'private', selfDeclaredMadeForKids: false, embeddable: true, publicStatsViewable: true } } }) });
-  } catch (e) {
-    return { result: 'UPLOADED_PRIVATE_UNVERIFIED', msg: 'YouTube Studio check karein. Worker se jawab nahi aaya: ' + e.message };
+  const buf = await fs.readFile(file);
+  const size = buf.length;
+  const metaBody = {
+    snippet: { title: meta.title, description: meta.description, tags: meta.tags, categoryId: meta.categoryId, defaultLanguage: 'en' },
+    status: { privacyStatus: 'private', selfDeclaredMadeForKids: false, embeddable: true, publicStatsViewable: true } };
+
+  // 1) Upload session shuru karo (is par abhi koi video nahi banti, dobara try safe hai)
+  let loc = '', startErr = '';
+  for (let i = 0; i < 3 && !loc; i++) {
+    try {
+      const r = await fetch('https://www.googleapis.com/upload/youtube/v3/videos?' + new URLSearchParams({ uploadType: 'resumable', part: 'snippet,status' }), {
+        method: 'POST', signal: AbortSignal.timeout(60000),
+        headers: { Authorization: 'Bearer ' + access, 'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': 'video/mp4', 'X-Upload-Content-Length': String(size) },
+        body: JSON.stringify(metaBody) });
+      if (r.status === 200 && r.headers.get('location')) { loc = r.headers.get('location'); mask(loc); break; }
+      const t = await r.text();
+      startErr = `Upload start HTTP ${r.status}: ${short(t)}`;
+      if (QUOTA.test(startErr)) return { result: 'QUOTA_WAIT', msg: startErr };
+      if (r.status >= 400 && r.status < 500 && r.status !== 429) return { result: 'FAILED', msg: startErr };
+    } catch (e) { startErr = 'Upload start failed: ' + e.message; }
+    await sleep(3000 * (i + 1));
   }
-  if (r.status < 400 && r.body?.id) return { id: r.body.id };
-  const msg = `Upload HTTP ${r.status}: ${short(r.body)}`;
-  if (QUOTA.test(msg)) return { result: 'QUOTA_WAIT', msg };
-  if (r.status >= 400 && r.status < 500) return { result: 'FAILED', msg };
-  return { result: 'UPLOADED_PRIVATE_UNVERIFIED', msg: 'YouTube Studio check karein. ' + msg };
+  if (!loc) return { result: 'FAILED', msg: startErr || 'Upload session nahi bana' };
+
+  // 2) Poori file bhejo; beech mein toote to session se poocho kahan tak pahunchi aur wahin se jari rakho
+  const parse = t => { try { return JSON.parse(t); } catch { return t; } };
+  const ask = async () => {
+    const r = await fetch(loc, { method: 'PUT', redirect: 'manual', signal: AbortSignal.timeout(60000),
+      headers: { 'Content-Range': `bytes */${size}` } });
+    const t = await r.text();
+    if (r.status === 200 || r.status === 201) return { id: parse(t)?.id };
+    if (r.status === 308) { const m = String(r.headers.get('range') || '').match(/bytes=0-(\d+)/); return { offset: m ? Number(m[1]) + 1 : 0 }; }
+    throw new Error(`HTTP ${r.status}: ${short(t)}`);
+  };
+  let offset = 0, lastErr = '';
+  for (let i = 0; i < 5; i++) {
+    try {
+      const r = await fetch(loc, { method: 'PUT', redirect: 'manual', signal: AbortSignal.timeout(900000),
+        headers: { 'Content-Type': 'video/mp4', 'Content-Range': `bytes ${offset}-${size - 1}/${size}` }, body: buf.subarray(offset) });
+      const b = parse(await r.text());
+      if ((r.status === 200 || r.status === 201) && b?.id) return { id: b.id };
+      lastErr = `Upload HTTP ${r.status}: ${short(b)}`;
+      if (QUOTA.test(lastErr)) return { result: 'QUOTA_WAIT', msg: lastErr };
+      if (r.status >= 400 && r.status < 500 && r.status !== 408 && r.status !== 429) return { result: 'FAILED', msg: lastErr };
+    } catch (e) { lastErr = 'Upload request failed: ' + e.message; }
+    await sleep(4000 * (i + 1));
+    try {
+      const s = await ask();
+      if (s.id) return { id: s.id };
+      offset = s.offset ?? 0;
+    } catch (e) { lastErr = 'Upload status check failed: ' + e.message; }
+  }
+  return { result: 'UPLOADED_PRIVATE_UNVERIFIED', msg: 'YouTube Studio check karein. ' + lastErr };
 }
 
 // ---------- Main
@@ -278,49 +348,97 @@ const setLast = (a, result, msg, video = '') => {
 };
 
 // 1) Pehle se private reh gayi videos publish karo
+step = 'recovery';
 for (const a of CFG.dryRun ? [] : accounts) {
-  const rows = mine(a).filter(h => up(h.result) === 'UPLOADED_PRIVATE_UNVERIFIED' && h.youtube_video_id).slice(0, 50);
+  let rows = mine(a).filter(h => up(h.result) === 'UPLOADED_PRIVATE_UNVERIFIED').slice(-50); // sab se nayi 50
   if (!rows.length) continue;
   try {
-    const res = await yt(a, 'status', 'GET', { part: PARTS, id: rows.map(h => h.youtube_video_id).join(',') });
+    // ID khali ho to title se channel par dhoondo
+    if (rows.some(h => !h.youtube_video_id)) {
+      const known = new Set(mine(a).map(h => String(h.youtube_video_id).trim()).filter(Boolean));
+      const recent = (await recentUploads(a)).filter(v => !known.has(v.id));
+      const norm = s => String(s).toLowerCase().replace(/\s+/g, ' ').trim();
+      for (const h of rows.filter(h => !h.youtube_video_id)) {
+        const m = recent.find(v => norm(v.title) === norm(h.title));
+        if (!m) {
+          // bahut purani row jo channel par nahi mili: dobara dobara na dekhne ke liye band kar do
+          const age = Date.now() - new Date(h.posted_at).getTime();
+          if (age > CFG.staleDays * 86400000) {
+            await updateRow('YT_History', h._row, { result: 'NOT_FOUND', result_message: 'Channel par video nahi mili (title match nahi hua)', copyright_check_status: 'UNKNOWN' });
+          }
+          continue;
+        }
+        h.youtube_video_id = m.id;
+        recent.splice(recent.indexOf(m), 1);
+        await updateRow('YT_History', h._row, { youtube_video_id: m.id });
+      }
+    }
+    rows = rows.filter(h => h.youtube_video_id);
+    if (!rows.length) continue;
+    const res = await yt(a, 'status', 'GET', { part: PARTS, id: rows.map(h => String(h.youtube_video_id).trim()).join(',') });
     let count = 0;
     for (const h of rows) {
-      const v = res.items?.find(x => x.id === h.youtube_video_id);
-      const s = v ? inspect(v) : { result: 'REJECTED', msg: 'Video channel par nahi mili', cc: 'UNKNOWN' };
-      let out = s.result ? s : null;
-      if (!out && s.privacy === CFG.privacy) out = { result: 'PUBLISHED', msg: 'Already ' + CFG.privacy, cc: 'CLEAR' };
-      else if (!out && s.ready && count < CFG.recoverMax) {
-        await publish(a, v.id); count++;
-        out = { result: 'PUBLISHED', msg: 'Recovered and published', cc: 'CLEAR' };
+      try {
+        const v = res.items?.find(x => x.id === String(h.youtube_video_id).trim());
+        const s = v ? inspect(v) : { result: 'REJECTED', msg: 'Video channel par nahi mili', cc: 'UNKNOWN' };
+        let out = s.result ? s : null;
+        if (!out && s.privacy === CFG.privacy) out = { result: 'PUBLISHED', msg: 'Already ' + CFG.privacy, cc: 'CLEAR' };
+        else if (!out && s.ready && count < CFG.recoverMax) {
+          await publish(a, v.id); count++;
+          out = { result: 'PUBLISHED', msg: 'Recovered and published', cc: 'CLEAR' };
+        }
+        if (out) await updateRow('YT_History', h._row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc });
+      } catch (e) {
+        // result wahi rehne do (agle run mein dobara try), wajah sheet mein likh do
+        await updateRow('YT_History', h._row, { result_message: short('Recovery fail: ' + e.message) }).catch(() => {});
+        if (QUOTA.test(e.message)) break;
       }
-      if (out) await updateRow('YT_History', h._row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc });
     }
   } catch (e) { log(`${tag(a)}: recovery agle run mein`); }
 }
 
-// 2) Har account ke liye video chuno aur upload karo
+// 2) Har account ke liye video chuno, edit karo aur upload karo
+step = 'processing';
 const pending = [];
 for (const a of accounts) {
+  let dir = '';
   try {
     await ytToken(a);
     const video = pickVideo(await fetchVideos(a.username), a.username, mine(a));
     if (!video) { setLast(a, 'SKIPPED', 'Koi nayi video nahi'); continue; }
     if (CFG.dryRun) { setLast(a, 'DRY_RUN', `${video.reason} ${video.url}`); continue; }
-    const meta = await metadata(a.channel_name, video.topic);
+
+    step = 'edit';
+    const ed = await editVideo(a, video);
+    dir = ed.dir;
+    step = 'processing';
+    if (!ed.res.ok) {
+      // FAILED row likhi jati hai taake maxFail ginti chale aur bot isi video par atka na rahe
+      const m = `Edit failed at ${ed.res.stage || '?'}: ${ed.res.error || 'unknown'}`;
+      await appendRow('YT_History', { posted_at: new Date().toISOString(), account_key: a.account_key, channel_name: a.channel_name,
+        tiktok_video_id: video.key, tiktok_video_url: video.url, result: 'FAILED', result_message: short(m),
+        selection_reason: video.reason, play_count: video.plays });
+      setLast(a, 'FAILED', m, video.key);
+      continue;
+    }
+
+    const meta = await metadata(a.channel_name || '', video.topic, ed.res.transcript);
     // Upload se PEHLE row likhi jati hai: run beech mein ruk bhi jaye to dobara upload nahi hogi
     const row = await appendRow('YT_History', { posted_at: new Date().toISOString(), account_key: a.account_key, channel_name: a.channel_name,
       tiktok_video_id: video.key, tiktok_video_url: video.url, result: 'UPLOADING', result_message: 'Agar ye yahin atki ho to YouTube Studio check karein',
       selection_reason: video.reason, play_count: video.plays, title: meta.title });
-    const u = await upload(a, video, meta);
+    const u = await upload(a, ed.file, meta);
     const result = u.id ? 'UPLOADED_PRIVATE_UNVERIFIED' : u.result;
-    const msg = u.id ? 'Uploaded, check ho rahi hai' : u.msg;
+    const msg = u.id ? `Uploaded (${ed.res.edit_mode || 'edited'}), check ho rahi hai` : u.msg;
     await updateRow('YT_History', row, { result, result_message: short(msg), youtube_video_id: u.id || '', copyright_check_status: u.id ? 'PENDING' : '' });
     setLast(a, result, msg, video.key);
     if (u.id) pending.push({ a, id: u.id, row, key: video.key });
   } catch (e) { setLast(a, e.result || 'ERROR', e.message); }
+  finally { if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {}); }
 }
 
 // 3) Sab uploads ek sath check karo (minutes bachte hain)
+step = 'polling';
 for (let n = 1; pending.length && n <= CFG.maxPolls; n++) {
   await sleep(CFG.pollSec * 1000);
   for (const p of [...pending]) {
@@ -339,12 +457,15 @@ for (let n = 1; pending.length && n <= CFG.maxPolls; n++) {
       setLast(p.a, out.result, out.msg, p.key);
     } catch (e) {
       log(`${tag(p.a)}: check fail, dobara try`);
-      if (QUOTA.test(e.message)) pending.splice(pending.indexOf(p), 1); // agle run mein publish hogi
+      // wajah sheet mein likh do (agle run mein recovery dobara try karegi)
+      await updateRow('YT_History', p.row, { result_message: short('Publish/check fail: ' + e.message) }).catch(() => {});
+      if (QUOTA.test(e.message)) pending.splice(pending.indexOf(p), 1);
     }
   }
 }
 
 // 4) Accounts sheet update
+step = 'accounts update';
 for (const [a, data] of last) {
   try { await updateRow('YT_Accounts', a._row, data); } catch (e) { log(`${tag(a)}: account row update fail`); problems++; }
 }
