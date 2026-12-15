@@ -9,9 +9,12 @@ const E = process.env;
 const num = (k, d) => (E[k] === undefined || E[k] === '' ? d : Number(E[k]));
 const CFG = {
   maxPages: num('MAX_PAGES', 40), minDur: num('MIN_DURATION_SEC', 3), maxDur: num('MAX_DURATION_SEC', 180),
-  maxFail: num('MAX_FAIL_RETRIES', 2), maxPolls: num('MAX_POLLS', 12), minPolls: num('MIN_POLLS_BEFORE_PUBLISH', 3),
-  pollSec: num('POLL_SEC', 60), recoverMax: num('RECOVER_MAX_PER_RUN', 15), privacy: E.PUBLISH_PRIVACY || 'public',
+  maxFail: num('MAX_FAIL_RETRIES', 2),
+  maxWaitMin: num('MAX_WAIT_MIN', 45),      // upload ke baad itni der tak sab videos ko public karne ka intezar
+  minAgeSec: num('MIN_AGE_SEC', 150),       // upload ke itne second baad hi public (copyright check ko waqt dene ke liye)
+  pollSec: num('POLL_SEC', 30), recoverMax: num('RECOVER_MAX_PER_RUN', 50), privacy: E.PUBLISH_PRIVACY || 'public',
   staleDays: num('STALE_DAYS', 3), editTimeoutMin: num('EDIT_TIMEOUT_MIN', 25),
+  forcePublish: E.FORCE_PUBLISH === 'true', // true: intezar ke baad processing baqi ho tab bhi public kar do
   preferHd: E.PREFER_HD === 'true', dryRun: E.DRY_RUN === 'true',
 };
 // PUBLIC REPO: logs sab dekh sakte hain. Log mein koi naam, link, key ya error body NAHI. Tafseel sirf Google Sheet mein.
@@ -348,6 +351,7 @@ const setLast = (a, result, msg, video = '') => {
 };
 
 // 1) Pehle se private reh gayi videos publish karo
+async function recover() {
 step = 'recovery';
 for (const a of CFG.dryRun ? [] : accounts) {
   let rows = mine(a).filter(h => up(h.result) === 'UPLOADED_PRIVATE_UNVERIFIED').slice(-50); // sab se nayi 50
@@ -387,7 +391,7 @@ for (const a of CFG.dryRun ? [] : accounts) {
           await publish(a, v.id); count++;
           out = { result: 'PUBLISHED', msg: 'Recovered and published', cc: 'CLEAR' };
         }
-        if (out) await updateRow('YT_History', h._row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc });
+        if (out) { await updateRow('YT_History', h._row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc }); h.result = out.result; }
       } catch (e) {
         // result wahi rehne do (agle run mein dobara try), wajah sheet mein likh do
         await updateRow('YT_History', h._row, { result_message: short('Recovery fail: ' + e.message) }).catch(() => {});
@@ -396,10 +400,42 @@ for (const a of CFG.dryRun ? [] : accounts) {
     }
   } catch (e) { log(`${tag(a)}: recovery agle run mein`); }
 }
+}
+await recover();
 
 // 2) Har account ke liye video chuno, edit karo aur upload karo
 step = 'processing';
 const pending = [];
+const dropPending = p => { const i = pending.indexOf(p); if (i >= 0) pending.splice(i, 1); };
+// Ek upload ko dekho: reject ho to delete, tayyar ho to public, warna baad mein dobara
+async function checkPending(p, final) {
+  const v = (await yt(p.a, 'status', 'GET', { part: PARTS, id: p.id })).items?.[0];
+  if (!v) return;
+  const age = Date.now() - p.t0;
+  let out = inspect(v);
+  if (out.result) {
+    try { await yt(p.a, 'delete', 'DELETE', { id: p.id }); } catch (e) { log(`${tag(p.a)}: delete fail`); }
+  } else if (out.privacy === CFG.privacy) {
+    out = { result: 'PUBLISHED', msg: 'Already ' + CFG.privacy, cc: 'CLEAR' };
+  } else if (age >= CFG.minAgeSec * 1000 && (out.ready || (final && CFG.forcePublish))) {
+    await publish(p.a, p.id);
+    out = out.ready ? { result: 'PUBLISHED', msg: 'Published (' + CFG.privacy + ')', cc: 'CLEAR' }
+      : { result: 'PUBLISHED', msg: 'Published (processing baqi thi)', cc: 'PENDING' };
+  } else return;
+  dropPending(p);
+  await updateRow('YT_History', p.row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc });
+  setLast(p.a, out.result, out.msg, p.key);
+}
+async function sweep(final = false) {
+  for (const p of [...pending]) {
+    try { await checkPending(p, final); }
+    catch (e) {
+      log(`${tag(p.a)}: check fail, dobara try`);
+      await updateRow('YT_History', p.row, { result_message: short('Publish/check fail: ' + e.message) }).catch(() => {});
+      if (QUOTA.test(e.message)) dropPending(p);
+    }
+  }
+}
 for (const a of accounts) {
   let dir = '';
   try {
@@ -432,37 +468,24 @@ for (const a of accounts) {
     const msg = u.id ? `Uploaded (${ed.res.edit_mode || 'edited'}), check ho rahi hai` : u.msg;
     await updateRow('YT_History', row, { result, result_message: short(msg), youtube_video_id: u.id || '', copyright_check_status: u.id ? 'PENDING' : '' });
     setLast(a, result, msg, video.key);
-    if (u.id) pending.push({ a, id: u.id, row, key: video.key });
+    if (u.id) pending.push({ a, id: u.id, row, key: video.key, t0: Date.now() });
+    await sweep();   // pehle ki uploads jo tayyar ho chuki hon unhein abhi public kar do
   } catch (e) { setLast(a, e.result || 'ERROR', e.message); }
   finally { if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {}); }
 }
 
-// 3) Sab uploads ek sath check karo (minutes bachte hain)
+// 3) Baqi uploads: sab public hone tak (ya MAX_WAIT_MIN poore hone tak) har POLL_SEC par check
 step = 'polling';
-for (let n = 1; pending.length && n <= CFG.maxPolls; n++) {
+const deadline = Date.now() + CFG.maxWaitMin * 60000;
+while (pending.length && Date.now() < deadline) {
   await sleep(CFG.pollSec * 1000);
-  for (const p of [...pending]) {
-    try {
-      const v = (await yt(p.a, 'status', 'GET', { part: PARTS, id: p.id })).items?.[0];
-      if (!v) continue;
-      let out = inspect(v);
-      if (out.result) {
-        try { await yt(p.a, 'delete', 'DELETE', { id: p.id }); } catch (e) { log(`${tag(p.a)}: delete fail`); }
-      } else if (out.ready && n >= CFG.minPolls) {
-        await publish(p.a, p.id);
-        out = { result: 'PUBLISHED', msg: 'Published (' + CFG.privacy + ')', cc: 'CLEAR' };
-      } else continue;
-      pending.splice(pending.indexOf(p), 1);
-      await updateRow('YT_History', p.row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc });
-      setLast(p.a, out.result, out.msg, p.key);
-    } catch (e) {
-      log(`${tag(p.a)}: check fail, dobara try`);
-      // wajah sheet mein likh do (agle run mein recovery dobara try karegi)
-      await updateRow('YT_History', p.row, { result_message: short('Publish/check fail: ' + e.message) }).catch(() => {});
-      if (QUOTA.test(e.message)) pending.splice(pending.indexOf(p), 1);
-    }
-  }
+  await sweep();
+  log(`Polling: ${pending.length} video baqi`);
 }
+if (pending.length) { step = 'final check'; await sweep(true); }
+if (pending.length) log(`${pending.length} video abhi private hain, agle run ki recovery unhein public karegi`);
+// Purani private reh gayi videos bhi isi run mein public karo
+await recover();
 
 // 4) Accounts sheet update
 step = 'accounts update';
