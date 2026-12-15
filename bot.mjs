@@ -12,8 +12,9 @@ const CFG = {
   maxFail: num('MAX_FAIL_RETRIES', 2),
   maxWaitMin: num('MAX_WAIT_MIN', 45),      // upload ke baad itni der tak sab videos ko public karne ka intezar
   minAgeSec: num('MIN_AGE_SEC', 150),       // upload ke itne second baad hi public (copyright check ko waqt dene ke liye)
-  pollSec: num('POLL_SEC', 30), recoverMax: num('RECOVER_MAX_PER_RUN', 50), privacy: E.PUBLISH_PRIVACY || 'public',
+  pollSec: num('POLL_SEC', 60), recoverMax: num('RECOVER_MAX_PER_RUN', 50), privacy: E.PUBLISH_PRIVACY || 'public',
   staleDays: num('STALE_DAYS', 3), editTimeoutMin: num('EDIT_TIMEOUT_MIN', 25),
+  directPublic: E.DIRECT_PUBLIC === 'true', // true: video seedha public upload ho (status/publish calls ka quota istemal nahi hota)
   forcePublish: E.FORCE_PUBLISH === 'true', // true: intezar ke baad processing baqi ho tab bhi public kar do
   preferHd: E.PREFER_HD === 'true', dryRun: E.DRY_RUN === 'true',
 };
@@ -35,6 +36,18 @@ const mask = v => { if (v && E.GITHUB_ACTIONS && !/[\r\n]/.test(v)) console.log(
 const log = (...a) => console.log(...a);
 const up = v => String(v || '').trim().toUpperCase();
 const short = v => (typeof v === 'string' ? v : JSON.stringify(v)).replace(/\s+/g, ' ').slice(0, 300);
+// Log ke liye sirf HTTP code + reason ka ek lafz (jaise "HTTP 403 forbidden"). Body/naam/link kabhi nahi.
+const why = e => {
+  const m = String(e?.message || '');
+  const code = m.match(/HTTP (\d{3})/)?.[1];
+  const reason = m.match(/"reason":\s*"([A-Za-z0-9_.-]{1,40})"/)?.[1];
+  return [code && 'HTTP ' + code, reason].filter(Boolean).join(' ') || e?.name || 'Error';
+};
+const quotaOut = new Set();   // jin Google projects (client id) ka aaj ka quota khatam ho chuka
+const outOfQuota = a => quotaOut.has(a.yt_client_id);
+// Jin projects ka 'queries' quota (status dekhna / public karna) khatam ya 0 hai: wahan video seedha public upload hoti hai
+const noQuery = new Set();
+const directFor = a => CFG.directPublic || noQuery.has(a.yt_client_id);
 const QUOTA = /quotaExceeded|uploadLimitExceeded|rateLimitExceeded|exceeded (your|the number)/i;
 let problems = 0;
 
@@ -273,7 +286,7 @@ async function upload(a, file, meta) {
   const size = buf.length;
   const metaBody = {
     snippet: { title: meta.title, description: meta.description, tags: meta.tags, categoryId: meta.categoryId, defaultLanguage: 'en' },
-    status: { privacyStatus: 'private', selfDeclaredMadeForKids: false, embeddable: true, publicStatsViewable: true } };
+    status: { privacyStatus: directFor(a) ? CFG.privacy : 'private', selfDeclaredMadeForKids: false, embeddable: true, publicStatsViewable: true } };
 
   // 1) Upload session shuru karo (is par abhi koi video nahi banti, dobara try safe hai)
   let loc = '', startErr = '';
@@ -354,6 +367,7 @@ const setLast = (a, result, msg, video = '') => {
 async function recover() {
 step = 'recovery';
 for (const a of CFG.dryRun ? [] : accounts) {
+  if (outOfQuota(a) || directFor(a)) continue;
   let rows = mine(a).filter(h => up(h.result) === 'UPLOADED_PRIVATE_UNVERIFIED').slice(-50); // sab se nayi 50
   if (!rows.length) continue;
   try {
@@ -395,10 +409,10 @@ for (const a of CFG.dryRun ? [] : accounts) {
       } catch (e) {
         // result wahi rehne do (agle run mein dobara try), wajah sheet mein likh do
         await updateRow('YT_History', h._row, { result_message: short('Recovery fail: ' + e.message) }).catch(() => {});
-        if (QUOTA.test(e.message)) break;
+        if (QUOTA.test(e.message)) { noQuery.add(a.yt_client_id); break; }
       }
     }
-  } catch (e) { log(`${tag(a)}: recovery agle run mein`); }
+  } catch (e) { if (QUOTA.test(e.message)) noQuery.add(a.yt_client_id); log(`${tag(a)}: recovery agle run mein (${why(e)})`); }
 }
 }
 await recover();
@@ -408,8 +422,7 @@ step = 'processing';
 const pending = [];
 const dropPending = p => { const i = pending.indexOf(p); if (i >= 0) pending.splice(i, 1); };
 // Ek upload ko dekho: reject ho to delete, tayyar ho to public, warna baad mein dobara
-async function checkPending(p, final) {
-  const v = (await yt(p.a, 'status', 'GET', { part: PARTS, id: p.id })).items?.[0];
+async function checkPending(p, final, v) {
   if (!v) return;
   const age = Date.now() - p.t0;
   let out = inspect(v);
@@ -426,19 +439,42 @@ async function checkPending(p, final) {
   await updateRow('YT_History', p.row, { result: out.result, result_message: out.msg, copyright_check_status: out.cc });
   setLast(p.a, out.result, out.msg, p.key);
 }
+// Har account ki saari pending videos ek hi call (1 unit) mein check hoti hain
 async function sweep(final = false) {
+  const groups = new Map();
   for (const p of [...pending]) {
-    try { await checkPending(p, final); }
+    if (outOfQuota(p.a) || directFor(p.a)) { dropPending(p); continue; }   // quota khatam: agle run ki recovery public karegi
+    if (!groups.has(p.a)) groups.set(p.a, []);
+    groups.get(p.a).push(p);
+  }
+  for (const [a, list] of groups) {
+    let items = [];
+    try { items = (await yt(a, 'status', 'GET', { part: PARTS, id: list.map(p => p.id).join(',') })).items || []; }
     catch (e) {
-      log(`${tag(p.a)}: check fail, dobara try`);
-      await updateRow('YT_History', p.row, { result_message: short('Publish/check fail: ' + e.message) }).catch(() => {});
-      if (QUOTA.test(e.message)) dropPending(p);
+      log(`${tag(a)}: check fail, dobara try (${why(e)})`);
+      if (QUOTA.test(e.message)) {
+        noQuery.add(a.yt_client_id);
+        for (const p of list) {
+          dropPending(p);
+          await updateRow('YT_History', p.row, { result_message: 'YouTube query quota khatam/0 hai: video private hai (Studio se public karen ya quota barhne par khud ho jayegi). Agli videos seedha public upload hongi' }).catch(() => {});
+        }
+      }
+      continue;
+    }
+    for (const p of list) {
+      try { await checkPending(p, final, items.find(x => x.id === p.id)); }
+      catch (e) {
+        log(`${tag(a)}: publish fail, dobara try (${why(e)})`);
+        await updateRow('YT_History', p.row, { result_message: short('Publish/check fail: ' + e.message) }).catch(() => {});
+        if (QUOTA.test(e.message)) { noQuery.add(a.yt_client_id); dropPending(p); }
+      }
     }
   }
 }
 for (const a of accounts) {
   let dir = '';
   try {
+    if (outOfQuota(a)) { setLast(a, 'QUOTA_WAIT', 'Is Google project ka YouTube quota khatam, agle run mein'); continue; }
     await ytToken(a);
     const video = pickVideo(await fetchVideos(a.username), a.username, mine(a));
     if (!video) { setLast(a, 'SKIPPED', 'Koi nayi video nahi'); continue; }
@@ -463,12 +499,15 @@ for (const a of accounts) {
     const row = await appendRow('YT_History', { posted_at: new Date().toISOString(), account_key: a.account_key, channel_name: a.channel_name,
       tiktok_video_id: video.key, tiktok_video_url: video.url, result: 'UPLOADING', result_message: 'Agar ye yahin atki ho to YouTube Studio check karein',
       selection_reason: video.reason, play_count: video.plays, title: meta.title });
+    const direct = directFor(a);
     const u = await upload(a, ed.file, meta);
-    const result = u.id ? 'UPLOADED_PRIVATE_UNVERIFIED' : u.result;
-    const msg = u.id ? `Uploaded (${ed.res.edit_mode || 'edited'}), check ho rahi hai` : u.msg;
-    await updateRow('YT_History', row, { result, result_message: short(msg), youtube_video_id: u.id || '', copyright_check_status: u.id ? 'PENDING' : '' });
+    if (u.result === 'QUOTA_WAIT') quotaOut.add(a.yt_client_id);
+    const result = u.id ? (direct ? 'PUBLISHED' : 'UPLOADED_PRIVATE_UNVERIFIED') : u.result;
+    const msg = u.id ? (direct ? `Uploaded directly as ${CFG.privacy} (${ed.res.edit_mode || 'edited'}), copyright check nahi hua`
+      : `Uploaded (${ed.res.edit_mode || 'edited'}), check ho rahi hai`) : u.msg;
+    await updateRow('YT_History', row, { result, result_message: short(msg), youtube_video_id: u.id || '', copyright_check_status: u.id ? (direct ? 'UNCHECKED' : 'PENDING') : '' });
     setLast(a, result, msg, video.key);
-    if (u.id) pending.push({ a, id: u.id, row, key: video.key, t0: Date.now() });
+    if (u.id && !direct) pending.push({ a, id: u.id, row, key: video.key, t0: Date.now() });
     await sweep();   // pehle ki uploads jo tayyar ho chuki hon unhein abhi public kar do
   } catch (e) { setLast(a, e.result || 'ERROR', e.message); }
   finally { if (dir) await fs.rm(dir, { recursive: true, force: true }).catch(() => {}); }
